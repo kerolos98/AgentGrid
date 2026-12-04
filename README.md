@@ -164,7 +164,22 @@ agentgrid/
 
 ## Production deployment boundary
 
-AgentGrid is an alpha Python library, not a hosted or managed enterprise service. Tool functions execute in the host application's process and with its operating-system permissions; type annotations help describe tool inputs but do not validate them at runtime. AgentGrid does not provide user authentication, authorization, tenant isolation, tool sandboxing, policy enforcement, quotas, or durable audit logging. Applications that expose agents to multiple users must implement those controls at their own service boundary and only register tools appropriate for that trust level.
+AgentGrid is an alpha Python SDK for embedding in trusted host applications, not a hosted or managed service. Tool functions execute in the host application's process and with its operating-system permissions. AgentGrid does not sandbox arbitrary tool functions or provide user identity, authentication, authorization, tenant isolation, policy enforcement, quotas, or durable audit logging. The host application owns identity and tenant separation, and must only register tools appropriate for each caller's trust level.
+
+`run_agent` validates that the prompt is non-empty, execution limits are positive integers, tool-call arguments decode to JSON objects, and local tool arguments bind to the Python function signature. Type annotations describe tool schemas; they are not a general runtime type-validation or security boundary. The defaults are `max_steps=8` tool-call rounds and `max_tool_calls=32` tool calls per run. Both limits can be raised per call. If the model requests more tool calls than allowed or still requests tools after the step limit, `run_agent` raises `ExecutionLimitError` instead of returning an incomplete tool-call response. Invalid tool arguments and tool exceptions also raise to the host application.
+
+These bounds limit orchestration, not wall-clock execution. In particular, a synchronous Python tool already running in-process cannot be safely interrupted by AgentGrid; there is no per-tool timeout guarantee. `MCPClient` can be used as a context manager for deterministic stdio transport cleanup:
+
+```python
+with MCPClient(mode="stdio", path="tools.py") as client:
+    result = client.call_tool("lookup", {"query": "example"})
+```
+
+### Runtime behavior migration
+
+Code that relied on `run_agent` returning a response after the model kept requesting tools beyond `max_steps` will now receive `ExecutionLimitError`. Catch that exception at the host boundary or pass a larger positive `max_steps`/`max_tool_calls` for workloads that need more execution. Calls with malformed JSON, non-object tool arguments, or arguments that do not match a local tool's function signature now fail explicitly before the function runs.
+
+AgentGrid uses the MCP Python SDK 1.x API (`mcp<2`); MCP SDK 2.x is not currently supported. Hosts that also require MCP 2.x should isolate those dependencies or wait for a compatible AgentGrid release.
 
 ---
 

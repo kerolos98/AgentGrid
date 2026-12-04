@@ -1,3 +1,3 @@
-from .orchestrator import Orchestrator
+from .orchestrator import ExecutionLimitError, Orchestrator
 
-__all__ = ["Orchestrator"]
+__all__ = ["ExecutionLimitError", "Orchestrator"]

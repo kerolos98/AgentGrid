@@ -1,16 +1,20 @@
 import inspect
 import json
 from dataclasses import dataclass, field
-from typing import List, Any, Optional, Dict
+from typing import Any, Dict, List, Optional
 
-from .utils.utils import parse_doc, map_mcp_to_litellm
-from .client import MCPClient
-from .components import MCPTool, MCPResource, MCPPrompt
-
-from mcp.server.fastmcp import FastMCP
 import mcp.types as mcp_types
 from litellm import completion
+from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
+
+from .client import MCPClient
+from .components import MCPPrompt, MCPResource, MCPTool
+from .utils.utils import map_mcp_to_litellm, parse_doc
+
+
+class ExecutionLimitError(RuntimeError):
+    """Raised when an agent requests execution beyond its configured limits."""
 
 
 # ==========================
@@ -253,11 +257,22 @@ class Orchestrator:
             return tool.schema
         raise ValueError("Invalid tool schema")
 
-    def execute_tool(self, agent: AgentConfig, tool_name: str, **kwargs: Any):
+    def _validate_tool_call(
+        self, agent: AgentConfig, tool_name: str, arguments: Dict[str, Any]
+    ):
+        if not isinstance(tool_name, str) or not tool_name:
+            raise ValueError("Tool call name must be a non-empty string")
+
         for t in agent.server_meta.tools:
             if getattr(t, "name", None) == tool_name:
-                return t.func(**kwargs)
+                if agent.server_meta.mode == "local":
+                    inspect.signature(t.func).bind(**arguments)
+                return t
         raise ValueError(f"Tool not found: {tool_name}")
+
+    def execute_tool(self, agent: AgentConfig, tool_name: str, **kwargs: Any):
+        tool = self._validate_tool_call(agent, tool_name, kwargs)
+        return tool.func(**kwargs)
 
     # --------------------------
     # EXECUTION ENGINE (CORE)
@@ -271,7 +286,19 @@ class Orchestrator:
         api_key=None,
         api_version=None,
         max_steps: int = 8,
+        max_tool_calls: int = 32,
     ):
+        if not isinstance(agent_name, str) or not agent_name.strip():
+            raise ValueError("agent_name must be a non-empty string")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be a non-empty string")
+        for limit_name, limit in (
+            ("max_steps", max_steps),
+            ("max_tool_calls", max_tool_calls),
+        ):
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                raise ValueError(f"{limit_name} must be a positive integer")
+
         optional_params = {
         "api_base": api_base,
         "api_key": api_key,
@@ -297,12 +324,13 @@ class Orchestrator:
         )
 
         step = 0
+        tool_call_count = 0
 
         # --------------------------
         # EXECUTION LOOP
         # --------------------------
 
-        while step < max_steps:
+        while True:
             msg = response.choices[0].message
             tool_calls = getattr(msg, "tool_calls", None)
 
@@ -310,11 +338,37 @@ class Orchestrator:
                 state.log("final", msg)
                 return response
 
-            state.messages.append(msg)
+            if step >= max_steps:
+                state.log("stop", "max_steps_reached")
+                raise ExecutionLimitError(
+                    f"Agent exceeded max_steps={max_steps} before returning a final response"
+                )
+            if tool_call_count + len(tool_calls) > max_tool_calls:
+                state.log("stop", "max_tool_calls_reached")
+                raise ExecutionLimitError(
+                    f"Agent requested more than max_tool_calls={max_tool_calls}"
+                )
+
+            parsed_tool_calls = []
             for call in tool_calls:
                 tool_name = call.function.name
-                args = json.loads(call.function.arguments)
+                if not isinstance(tool_name, str) or not tool_name:
+                    raise ValueError("Tool call name must be a non-empty string")
+                try:
+                    args = json.loads(call.function.arguments)
+                except (TypeError, json.JSONDecodeError) as error:
+                    raise ValueError(
+                        f"Tool {tool_name!r} arguments must be valid JSON"
+                    ) from error
+                if not isinstance(args, dict):
+                    raise TypeError(
+                        f"Tool {tool_name!r} arguments must decode to a JSON object"
+                    )
+                self._validate_tool_call(agent, tool_name, args)
+                parsed_tool_calls.append((call, tool_name, args))
 
+            state.messages.append(msg)
+            for call, tool_name, args in parsed_tool_calls:
                 state.log("tool_call", {"tool": tool_name, "args": args})
                 if self.agents[agent_name].server_meta.mode == "stdio":
                     state.log("tool_call_error", "Tool calls not supported in stdio mode")
@@ -332,6 +386,8 @@ class Orchestrator:
                     }
                 )
 
+            step += 1
+            tool_call_count += len(tool_calls)
             response = completion(
                 model=agent.model,
                 messages=state.messages,
@@ -339,8 +395,3 @@ class Orchestrator:
                 tool_choice="auto",
                 **active_params 
             )
-
-            step += 1
-
-        state.log("stop", "max_steps_reached")
-        return response
