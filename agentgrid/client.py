@@ -2,9 +2,9 @@ import asyncio
 import os
 import sys
 import threading
-
 from contextlib import AsyncExitStack
 from typing import Optional
+
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -27,22 +27,46 @@ class BackgroundLoop:
 
     def run(self, coro):
         if self.loop.is_closed():
+            if hasattr(coro, "close"):
+                coro.close()
             raise RuntimeError("Background event loop is closed")
+        if threading.current_thread() is self.thread:
+            if hasattr(coro, "close"):
+                coro.close()
+            raise RuntimeError("Cannot synchronously run a coroutine on the background loop thread")
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
         return future.result()
+
+    async def _shutdown_loop(self):
+        current_task = asyncio.current_task()
+        pending = [
+            task
+            for task in asyncio.all_tasks(self.loop)
+            if task is not current_task and not task.done()
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await self.loop.shutdown_asyncgens()
 
     def close(self):
         if self.loop.is_closed():
             return
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        if threading.current_thread() is not self.thread:
+        if threading.current_thread() is self.thread:
+            raise RuntimeError("Cannot close the background loop from its own thread")
+        try:
+            self.run(self._shutdown_loop())
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
             self.thread.join()
-        self.loop.close()
+            self.loop.close()
 
 
 class MCPClient:
     def __init__(self, mode: Optional[str] = None, orch_kit: Optional[object] = None, path: Optional[str] = None):
         self.mode = mode
+        self.path = path
 
         # In-process data configurations
         self.orch = orch_kit
@@ -113,6 +137,7 @@ class MCPClient:
     def connect_to_server(self, path):
         if self.bg is not None:
             raise RuntimeError("Stdio transport is already initialized")
+        self.path = path
         self.bg = BackgroundLoop()
         try:
             return self.bg.run(self._async_connect(path))
@@ -122,6 +147,7 @@ class MCPClient:
             finally:
                 self.bg.close()
                 self.bg = None
+                self.exit_stack = AsyncExitStack()
             raise
 
     def _run_stdio(self, coro):
@@ -200,3 +226,17 @@ class MCPClient:
         finally:
             self.bg.close()
             self.bg = None
+            self.session = None
+            self.exit_stack = AsyncExitStack()
+
+    def __enter__(self):
+        if self.mode == "local":
+            self.connect()
+        elif self.mode == "stdio" and self.path:
+            self.connect_to_server(self.path)
+        elif self.mode != "stdio":
+            self.connect()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()

@@ -26,11 +26,22 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Operating System :: OS Independent",
 ]
-keywords = ["ai", "agents", "llm", "rag", "ollama", "local-llm", "tool-calling"]
+keywords = [
+    "ai",
+    "agents",
+    "agent-orchestration",
+    "mcp",
+    "llm",
+    "local-llm",
+    "ollama",
+    "rag",
+    "tool-calling",
+    "python-sdk",
+]
 dependencies = [
     "litellm>=1.82.2",
     "pydantic>=2.12.5",
-    "fastmcp>=3.2.4"
+    "mcp>=1.12,<2"
 ]
 
 [project.urls]
