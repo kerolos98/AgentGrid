@@ -181,6 +181,12 @@ Code that relied on `run_agent` returning a response after the model kept reques
 
 AgentGrid uses the MCP Python SDK 1.x API (`mcp<2`); MCP SDK 2.x is not currently supported. Hosts that also require MCP 2.x should isolate those dependencies or wait for a compatible AgentGrid release.
 
+## Package releases
+
+The package version is derived from Git tags by `setuptools-scm`. For a release, create a GitHub Release from a `vX.Y.Z` tag (for example, `v1.2.3`); the resulting package version is `X.Y.Z`. The PyPI publishing workflow runs when that GitHub Release is published.
+
+Before publishing, configure the PyPI project with a GitHub Actions trusted publisher for repository `kerolos98/AgentGrid`, workflow `.github/workflows/python-publish.yml`, and GitHub environment `pypi`. Create the `pypi` environment in the repository's Actions environment settings and configure any required deployment protections there. This workflow does not use a PyPI API token.
+
 ---
 
 ## 🚀 Roadmap
