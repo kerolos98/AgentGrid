@@ -235,7 +235,7 @@ Before publishing, configure the PyPI project with a GitHub Actions trusted publ
 
 ## 🚀 Roadmap
 
-* [ ] Tool validation layer
+* [x] Runtime tool validation (shipped in #3)
 * [ ] Retry / fallback system
 * [ ] Memory support
 * [ ] CLI interface
