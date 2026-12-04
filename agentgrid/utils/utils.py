@@ -1,5 +1,6 @@
 import re
 import copy
+from typing import Optional
 
 
 def clean_schema(schema):
@@ -57,7 +58,21 @@ def map_mcp_to_litellm(mcp_tool):
     }
 
 
-def parse_doc(doc: str):
+def parse_doc(doc: Optional[str]):
+    if not doc or not doc.strip():
+        return {}
+
     meta = {}
-    meta["description"]=doc.strip()
+    description = []
+    for line in doc.splitlines():
+        match = re.match(r"^\s*(type|name|uri|description)\s*:\s*(.*?)\s*$", line)
+        if match:
+            key, value = match.groups()
+            meta[key] = value
+        else:
+            description.append(line)
+
+    if not meta.get("description"):
+        meta["description"] = "\n".join(description).strip()
+
     return meta

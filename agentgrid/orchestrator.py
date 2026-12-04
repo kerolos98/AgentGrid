@@ -208,7 +208,7 @@ class Orchestrator:
 
     def register_to_mcp(self):
         if self.server:
-            return self.server, "stdio"
+            return self.server, "local"
 
         server = FastMCP()
         for comp in self.tools_list + self.resources_list + self.prompts_list:
@@ -244,8 +244,8 @@ class Orchestrator:
     # TOOL SYSTEM
     # --------------------------
 
-    def _tool_schema(self, tool):
-        if self.agents[next(iter(self.agents))].server_meta.mode == "stdio":
+    def _tool_schema(self, agent, tool):
+        if agent.server_meta.mode == "stdio":
             return map_mcp_to_litellm(tool)
         if hasattr(tool, "get_json_schema"):
             return tool.get_json_schema()
@@ -286,7 +286,7 @@ class Orchestrator:
         state = AgentState()
         state.messages.append({"role": "user", "content": prompt})
 
-        tools = [self._tool_schema(t) for t in agent.server_meta.tools]
+        tools = [self._tool_schema(agent, t) for t in agent.server_meta.tools]
         active_params = {k: v for k, v in optional_params.items() if v is not None}
         response = completion(
             model=agent.model,
@@ -310,6 +310,7 @@ class Orchestrator:
                 state.log("final", msg)
                 return response
 
+            state.messages.append(msg)
             for call in tool_calls:
                 tool_name = call.function.name
                 args = json.loads(call.function.arguments)
@@ -323,7 +324,6 @@ class Orchestrator:
 
                 state.log("tool_result", result)
 
-                state.messages.append(msg)
                 state.messages.append(
                     {
                         "role": "tool",
