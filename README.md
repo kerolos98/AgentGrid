@@ -88,6 +88,14 @@ AgentGrid automatically:
 
 ## ⚡ Quick Example
 
+Install the `agentgrid-framework` distribution:
+
+```bash
+python -m pip install agentgrid-framework
+```
+
+The Python import package remains `agentgrid`:
+
 ```python
 from agentgrid import Orchestrator
 import agentgrid.tools.github_tools as github_tools
@@ -182,6 +190,8 @@ Code that relied on `run_agent` returning a response after the model kept reques
 AgentGrid uses the MCP Python SDK 1.x API (`mcp<2`); MCP SDK 2.x is not currently supported. Hosts that also require MCP 2.x should isolate those dependencies or wait for a compatible AgentGrid release.
 
 ## Package releases
+
+The PyPI distribution is named `agentgrid-framework`; Python code continues to import `agentgrid`. Recheck that the distribution name is available before publishing, because an availability check does not reserve it.
 
 The package version is derived from Git tags by `setuptools-scm`. For a release, create a GitHub Release from a `vX.Y.Z` tag (for example, `v1.2.3`); the resulting package version is `X.Y.Z`. The PyPI publishing workflow runs when that GitHub Release is published.
 
