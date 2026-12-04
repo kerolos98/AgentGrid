@@ -8,25 +8,36 @@ from typing import Optional
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-env = os.environ.copy()
-env["PYTHONPATH"] = os.getcwd()
 
 class BackgroundLoop:
     def __init__(self):
         self.loop = asyncio.new_event_loop()
+        self.started = threading.Event()
         self.thread = threading.Thread(
             target=self._run_loop,
             daemon=True
         )
         self.thread.start()
+        self.started.wait()
 
     def _run_loop(self):
         asyncio.set_event_loop(self.loop)
+        self.started.set()
         self.loop.run_forever()
 
     def run(self, coro):
+        if self.loop.is_closed():
+            raise RuntimeError("Background event loop is closed")
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
         return future.result()
+
+    def close(self):
+        if self.loop.is_closed():
+            return
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        if threading.current_thread() is not self.thread:
+            self.thread.join()
+        self.loop.close()
 
 
 class MCPClient:
@@ -45,7 +56,7 @@ class MCPClient:
         # Stdio configurations
         self.session = None
         self.exit_stack = AsyncExitStack()
-        self.bg = BackgroundLoop()
+        self.bg = None
 
     def connect(self):
         if self.mode == "local":
@@ -77,7 +88,7 @@ class MCPClient:
         server_params = StdioServerParameters(
             command=command,
             args=[path, "stdio"],
-            env=env
+            env=os.environ.copy()
         )
 
         self.transport = stdio_client(server_params)
@@ -100,9 +111,23 @@ class MCPClient:
         return self 
 
     def connect_to_server(self, path):
-        return self.bg.run(
-            self._async_connect(path)
-        )
+        if self.bg is not None:
+            raise RuntimeError("Stdio transport is already initialized")
+        self.bg = BackgroundLoop()
+        try:
+            return self.bg.run(self._async_connect(path))
+        except Exception:
+            try:
+                self.bg.run(self.exit_stack.aclose())
+            finally:
+                self.bg.close()
+                self.bg = None
+            raise
+
+    def _run_stdio(self, coro):
+        if self.bg is None:
+            raise RuntimeError("Stdio transport is not initialized")
+        return self.bg.run(coro)
 
     # =========================
     # 🔹 Tool Calls
@@ -115,7 +140,7 @@ class MCPClient:
 
         elif self.mode == "stdio":
             # Safely executed on background loop thread
-            return self.bg.run(self.session.call_tool(name, arguments))
+            return self._run_stdio(self.session.call_tool(name, arguments))
         else:
             raise RuntimeError("Client not connected")
 
@@ -130,7 +155,7 @@ class MCPClient:
 
         elif self.mode == "stdio":
             # 🌟 FIX 3: Route through background thread runner to prevent blocking/runtime crash
-            return self.bg.run(self.session.get_resource(name, arguments))
+            return self._run_stdio(self.session.get_resource(name, arguments))
         else:
             raise RuntimeError("Client not connected")
 
@@ -146,7 +171,7 @@ class MCPClient:
 
         elif self.mode == "stdio":
             # 🌟 FIX 4: Route through background loop thread runner
-            return self.bg.run(self.session.get_prompt(name, arguments))
+            return self._run_stdio(self.session.get_prompt(name, arguments))
         else:
             raise RuntimeError("Client not connected")
 
@@ -159,7 +184,7 @@ class MCPClient:
             return list(self.tools.keys())
 
         elif self.mode == "stdio":
-            response = self.bg.run(self.session.list_tools())
+            response = self._run_stdio(self.session.list_tools())
             return [tool.name for tool in response.tools]
         else:
             raise RuntimeError("Client not connected")
@@ -168,5 +193,10 @@ class MCPClient:
     # 🔹 Close
     # =========================
     def close(self):
-        # Clean up async stack resources inside the background thread
-        return self.bg.run(self.exit_stack.aclose())
+        if self.bg is None:
+            return
+        try:
+            return self.bg.run(self.exit_stack.aclose())
+        finally:
+            self.bg.close()
+            self.bg = None

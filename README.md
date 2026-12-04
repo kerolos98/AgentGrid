@@ -162,6 +162,10 @@ agentgrid/
 * Always validate tool inputs (recommended)
 * Git tools require a valid git repository
 
+## Production deployment boundary
+
+AgentGrid is an alpha Python library, not a hosted or managed enterprise service. Tool functions execute in the host application's process and with its operating-system permissions; type annotations help describe tool inputs but do not validate them at runtime. AgentGrid does not provide user authentication, authorization, tenant isolation, tool sandboxing, policy enforcement, quotas, or durable audit logging. Applications that expose agents to multiple users must implement those controls at their own service boundary and only register tools appropriate for that trust level.
+
 ---
 
 ## 🚀 Roadmap
