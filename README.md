@@ -172,7 +172,41 @@ agentgrid/
 
 ## Production deployment boundary
 
-AgentGrid is an alpha Python SDK for embedding in trusted host applications, not a hosted or managed service. Tool functions execute in the host application's process and with its operating-system permissions. AgentGrid does not sandbox arbitrary tool functions or provide user identity, authentication, authorization, tenant isolation, policy enforcement, quotas, or durable audit logging. The host application owns identity and tenant separation, and must only register tools appropriate for each caller's trust level.
+AgentGrid is an alpha Python SDK for embedding in trusted host applications, not a hosted or managed service. Tool functions execute in the host application's process and with its operating-system permissions. AgentGrid does not sandbox arbitrary tool functions or provide user identity, authentication, authorization, tenant isolation, a built-in security policy engine, quotas, or durable audit logging. Optional tool hooks let a host apply its own per-run decisions and receive audit events; they do not replace host-owned identity checks or tenant separation. The host application must only register tools appropriate for each caller's trust level.
+
+### Optional tool allowlists, policies, and audit events
+
+`add_agent` accepts `allowed_tools`, an optional iterable of registered tool names. When set, calls outside that per-agent allowlist raise `ToolPolicyError` before execution. Without an allowlist, existing tool availability is unchanged.
+
+`run_agent` also accepts per-run `tool_policy`, `tool_context`, and `audit_callback` arguments. The policy receives a `ToolPolicyRequest` containing `agent_name`, `tool_name`, the tool `arguments`, and the exact `context` passed for that run. It must return `True` to allow a call or `False` to deny it. A policy exception or non-boolean result raises `ToolPolicyError`; the original callback exception remains chained as its cause. In a batch of requested tools, all calls are validated and authorized before any tool in that batch executes.
+
+```python
+from agentgrid import Orchestrator, ToolAuditEvent, ToolPolicyRequest
+
+
+def allow_tool(request: ToolPolicyRequest) -> bool:
+    # Apply host-owned checks using request.context and, if needed, arguments.
+    return request.context["allowed"]
+
+
+def persist_event(event: ToolAuditEvent) -> None:
+    # Persist metadata through the host's audit system.
+    print(event.event, event.agent_name, event.tool_name)
+
+
+orchestrator.add_agent("worker", model="...", allowed_tools=["lookup"])
+response = orchestrator.run_agent(
+    "worker",
+    "Look this up",
+    tool_policy=allow_tool,
+    tool_context={"allowed": True},
+    audit_callback=persist_event,
+)
+```
+
+Audit callbacks are synchronous and receive frozen `ToolAuditEvent` objects. Each contains only `event`, `agent_name`, `tool_name`, `decision` (boolean or `None`), and `error_type` (exception class name or `None`). Current event names are `tool_allowed`, `tool_denied`, `tool_policy_error`, `tool_started`, `tool_succeeded`, and `tool_failed`. Events deliberately omit tool arguments, tool results, policy context, caller identity, and tenant identity. The policy callback itself does receive tool arguments and host context, so treat both as sensitive. Audit callback exceptions propagate to the caller; an exception from an event emitted after tool execution cannot undo that tool's side effects.
+
+Per-run policy and context are not saved on the shared `Orchestrator`. The public `execute_tool` helper enforces an agent's allowlist, but per-run policy and audit callbacks apply to `run_agent` executions only. Hosts remain responsible for authentication, authorization identity, tenant isolation, safe tool registration, policy decisions, and durable audit storage. These hooks do not isolate tool code or provide a subprocess/container sandbox.
 
 `run_agent` validates that the prompt is non-empty, execution limits are positive integers, tool-call arguments decode to JSON objects, and local tool arguments bind to the Python function signature. Type annotations describe tool schemas; they are not a general runtime type-validation or security boundary. The defaults are `max_steps=8` tool-call rounds and `max_tool_calls=32` tool calls per run. Both limits can be raised per call. If the model requests more tool calls than allowed or still requests tools after the step limit, `run_agent` raises `ExecutionLimitError` instead of returning an incomplete tool-call response. Invalid tool arguments and tool exceptions also raise to the host application.
 

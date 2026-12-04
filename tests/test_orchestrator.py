@@ -7,7 +7,11 @@ import pytest
 
 from agentgrid.client import BackgroundLoop, MCPClient
 from agentgrid.components import MCPTool
-from agentgrid.orchestrator import ExecutionLimitError, Orchestrator
+from agentgrid.orchestrator import (
+    ExecutionLimitError,
+    Orchestrator,
+    ToolPolicyError,
+)
 from agentgrid.utils.utils import parse_doc
 
 
@@ -344,3 +348,227 @@ def test_background_loop_cancels_pending_tasks_when_closed():
     loop.close()
 
     assert task.cancelled()
+
+
+def _tool_call_response(tool_name, arguments):
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="call-1",
+                            function=SimpleNamespace(
+                                name=tool_name, arguments=json.dumps(arguments)
+                            ),
+                        )
+                    ]
+                )
+            )
+        ]
+    )
+
+
+def _final_response():
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=None))]
+    )
+
+
+def test_agent_allowlist_allows_configured_tools_and_denies_others_before_execution():
+    executed = []
+    events = []
+
+    def safe_tool(secret):
+        executed.append(secret)
+        return "sensitive result"
+
+    def blocked_tool(secret):
+        executed.append(secret)
+        return "blocked"
+
+    orchestrator = Orchestrator({})
+    orchestrator.tools_list.extend(
+        [
+            MCPTool(safe_tool, {"type": "tool", "name": "safe_tool"}),
+            MCPTool(blocked_tool, {"type": "tool", "name": "blocked_tool"}),
+        ]
+    )
+    orchestrator.add_agent("worker", "test-model", allowed_tools=["safe_tool"])
+    audit = events.append
+
+    with patch(
+        "agentgrid.orchestrator.completion",
+        side_effect=[
+            _tool_call_response("safe_tool", {"secret": "credential"}),
+            _final_response(),
+            _tool_call_response("blocked_tool", {"secret": "credential"}),
+        ],
+    ):
+        orchestrator.run_agent("worker", "run safe", audit_callback=audit)
+        with pytest.raises(ToolPolicyError, match="not allowed"):
+            orchestrator.run_agent("worker", "run blocked", audit_callback=audit)
+
+    assert executed == ["credential"]
+    assert [event.event for event in events] == [
+        "tool_allowed",
+        "tool_started",
+        "tool_succeeded",
+        "tool_denied",
+    ]
+    assert all(
+        set(event.__dict__)
+        == {
+            "event",
+            "agent_name",
+            "tool_name",
+            "decision",
+            "error_type",
+        }
+        for event in events
+    )
+    assert "credential" not in repr(events)
+    assert "sensitive result" not in repr(events)
+
+    with pytest.raises(ToolPolicyError, match="not allowed"):
+        orchestrator.execute_tool(
+            orchestrator.agents["worker"],
+            "blocked_tool",
+            secret="credential",
+        )
+    assert executed == ["credential"]
+
+
+def test_run_policy_receives_only_that_runs_context_and_denial_has_no_side_effects():
+    executed = []
+    requests = []
+
+    def perform(value):
+        executed.append(value)
+        return value
+
+    def policy(request):
+        requests.append(request)
+        return request.context["allow"]
+
+    orchestrator = Orchestrator({})
+    orchestrator.tools_list.append(
+        MCPTool(perform, {"type": "tool", "name": "perform"})
+    )
+    orchestrator.add_agent("worker", "test-model")
+
+    with patch(
+        "agentgrid.orchestrator.completion",
+        side_effect=[
+            _tool_call_response("perform", {"value": "first"}),
+            _final_response(),
+            _tool_call_response("perform", {"value": "second"}),
+            _tool_call_response("perform", {"value": "third"}),
+            _final_response(),
+        ],
+    ):
+        orchestrator.run_agent(
+            "worker",
+            "first run",
+            tool_policy=policy,
+            tool_context={"run": "first", "allow": True},
+        )
+        with pytest.raises(ToolPolicyError, match="denied"):
+            orchestrator.run_agent(
+                "worker",
+                "second run",
+                tool_policy=policy,
+                tool_context={"run": "second", "allow": False},
+            )
+        orchestrator.run_agent("worker", "third run")
+
+    assert [request.context["run"] for request in requests] == ["first", "second"]
+    assert [request.arguments for request in requests] == [
+        {"value": "first"},
+        {"value": "second"},
+    ]
+    assert executed == ["first", "third"]
+
+
+def test_run_policy_preflights_every_call_in_batch_before_executing_any():
+    executed = []
+    orchestrator = Orchestrator({})
+    orchestrator.tools_list.append(
+        MCPTool(
+            lambda value: executed.append(value),
+            {"type": "tool", "name": "perform"},
+        )
+    )
+    orchestrator.add_agent("worker", "test-model")
+    response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    tool_calls=[
+                        SimpleNamespace(
+                            id="call-1",
+                            function=SimpleNamespace(
+                                name="perform", arguments='{"value": "first"}'
+                            ),
+                        ),
+                        SimpleNamespace(
+                            id="call-2",
+                            function=SimpleNamespace(
+                                name="perform", arguments='{"value": "second"}'
+                            ),
+                        ),
+                    ]
+                )
+            )
+        ]
+    )
+
+    def policy(request):
+        return request.arguments["value"] == "first"
+
+    with (
+        patch("agentgrid.orchestrator.completion", return_value=response),
+        pytest.raises(ToolPolicyError, match="denied"),
+    ):
+        orchestrator.run_agent("worker", "work", tool_policy=policy)
+
+    assert executed == []
+
+
+def test_run_policy_callback_errors_are_explicit_and_prevent_tool_execution():
+    executed = []
+    events = []
+
+    def perform():
+        executed.append(True)
+
+    def broken_policy(_request):
+        raise RuntimeError("policy service unavailable")
+
+    orchestrator = Orchestrator({})
+    orchestrator.tools_list.append(
+        MCPTool(perform, {"type": "tool", "name": "perform"})
+    )
+    orchestrator.add_agent("worker", "test-model")
+
+    with (
+        patch(
+            "agentgrid.orchestrator.completion",
+            return_value=_tool_call_response("perform", {}),
+        ),
+        pytest.raises(ToolPolicyError, match="callback failed") as error,
+    ):
+        orchestrator.run_agent(
+            "worker",
+            "work",
+            tool_policy=broken_policy,
+            tool_context={"tenant": "x"},
+            audit_callback=events.append,
+        )
+
+    assert isinstance(error.value.__cause__, RuntimeError)
+    assert executed == []
+    assert [(event.event, event.error_type) for event in events] == [
+        ("tool_policy_error", "RuntimeError")
+    ]
+    assert "policy service unavailable" not in repr(events)
